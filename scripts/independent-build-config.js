@@ -8,7 +8,7 @@ function buildConfiguration(profile) {
     artifactName: `LM-Market-Bot-${id.profile}-Setup-\${version}.\${ext}`,
     directories: { ...base.directories, output: `release/${id.slug}` },
     extraMetadata: { name: id.name, installationProfile: id.profile },
-    win: { ...base.win, executableName: id.productName },
+    win: { ...base.win, executableName: id.productName, icon: `electron/assets/lm-market-bot-${id.slug}.ico` },
     publish: [{ provider: 'generic', url: 'https://github.com/aephiaviktor/lm-market-bot/releases/latest/download/', channel: id.slug }],
   };
 }

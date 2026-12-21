@@ -59,3 +59,18 @@ test('effective builder configuration does not inherit incompatible shared GitHu
  await validateConfiguration(config,null);
  assert.deepEqual(config.publish,[{provider:'generic',url:'https://github.com/aephiaviktor/lm-market-bot/releases/latest/download/',channel:'mud'}]);
 });
+
+test('each Windows executable uses a distinct faction icon after merging builder settings', async () => {
+  const { getConfig } = require('app-builder-lib/out/util/config/config');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const icons = new Set();
+  for (const profile of ['MUD', 'ONI', 'USTUR']) {
+    const config = await getConfig(root, null, buildConfiguration(profile));
+    assert.equal(config.win.icon, 'electron/assets/lm-market-bot-' + profile.toLowerCase() + '.ico');
+    const icon = fs.readFileSync(path.join(root, config.win.icon));
+    assert.equal(icon.readUInt32LE(0), 0x00010000);
+    icons.add(require('node:crypto').createHash('sha256').update(icon).digest('hex'));
+  }
+  assert.equal(icons.size, 3);
+});
