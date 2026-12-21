@@ -21,8 +21,9 @@ contextBridge.exposeInMainWorld('botApi', {
   redeemCertificate: (payload) => ipcRenderer.invoke('bot:redeem-certificate', payload),
   getCrewDepositStatus: () => ipcRenderer.invoke('crew-deposit:status'),
   depositCrew: (payload) => ipcRenderer.invoke('crew-deposit:run', payload),
-  getBotStatus: () => ipcRenderer.invoke('bot:status'),
-  rerunAssets: (assets) => ipcRenderer.invoke('bot:rerun-assets', assets),
+  getRpcUsage: (day) => ipcRenderer.invoke('bot:rpc-usage', day),
+  getBotStatus: (scheduled) => ipcRenderer.invoke('bot:status', scheduled === true),
+  rerunAssets: (assets, signals) => ipcRenderer.invoke('bot:rerun-assets', assets, signals),
   checkForUpdates: () => ipcRenderer.invoke('updates:check'),
   downloadUpdateAndRestart: () => ipcRenderer.invoke('updates:download-and-restart'),
   onUpdateProgress: (handler) => {

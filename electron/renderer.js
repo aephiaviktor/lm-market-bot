@@ -1341,6 +1341,7 @@ async function maybeAutoRerunFromStatus(snapshot, running) {
 
   const now = Date.now();
   const touched = new Set();
+  const signals = new Map();
 
   for (const [signalKey, next] of nextSignals.entries()) {
     const prev = previousAssetSignals.get(signalKey);
@@ -1358,6 +1359,8 @@ async function maybeAutoRerunFromStatus(snapshot, running) {
       const lastAt = assetLastRerunAtMs.get(asset) || 0;
       if (now - lastAt >= AUTO_RERUN_COOLDOWN_MS) {
         touched.add(asset);
+        const mask = Number(inventoryChanged) + 2 * Number(openRemainingChanged) + 4 * Number(openCountChanged);
+        signals.set(asset, (signals.get(asset) || 0) | mask);
       }
     }
   }
@@ -1369,7 +1372,7 @@ async function maybeAutoRerunFromStatus(snapshot, running) {
   const assets = Array.from(touched);
   try {
     appendLog(`[${new Date().toISOString()}] [INFO] Detected live asset changes, rerunning: ${assets.join(', ')}`);
-    const result = await window.botApi.rerunAssets(assets);
+    const result = await window.botApi.rerunAssets(assets, [...signals]);
     if (result?.ok) {
       const stamp = Date.now();
       assets.forEach((asset) => assetLastRerunAtMs.set(asset, stamp));
@@ -1430,9 +1433,9 @@ function renderStatusSnapshot(snapshot) {
   void maybeAutoRerunFromStatus(snapshot, running);
 }
 
-async function refreshBotStatus() {
+async function refreshBotStatus(scheduled = false) {
   try {
-    const snapshot = await window.botApi.getBotStatus();
+    const snapshot = await window.botApi.getBotStatus(scheduled);
     renderStatusSnapshot(snapshot || {});
   } catch (err) {
     appendLog(`[${new Date().toISOString()}] [ERROR] Failed to fetch bot status: ${err?.message || String(err)}`);
@@ -1442,7 +1445,7 @@ async function refreshBotStatus() {
 function startStatusPolling() {
   stopStatusPolling();
   statusPollHandle = window.setInterval(() => {
-    void refreshBotStatus();
+    void refreshBotStatus(true);
   }, STATUS_POLL_MS);
 }
 

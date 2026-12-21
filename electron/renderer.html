@@ -6,6 +6,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
     <title>LM Market Bot</title>
     <link rel="stylesheet" href="./renderer.css" />
+    <link rel="stylesheet" href="./rpc-usage.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -17,6 +18,7 @@
               <h1>LM Market Bot</h1>
               <span class="app-version" id="app-version">v0.2.64</span>
             </div>
+            <button type="button" id="rpc-open">RPC Usage</button>
             <span class="running-pill stopped" id="running-pill">Stopped</span>
           </div>
 
@@ -333,6 +335,16 @@
       </section>
     </div>
 
+    <dialog id="rpc-dialog" aria-labelledby="rpc-title">
+      <header>
+        <h2 id="rpc-title">RPC Usage</h2>
+        <label>UTC day <select id="rpc-day"></select></label>
+        <button type="button" id="rpc-refresh">Refresh</button>
+        <button type="button" id="rpc-close">Close</button>
+      </header>
+      <div id="rpc-body"></div>
+    </dialog>
+    <script src="./rpc-usage.js"></script>
     <script src="./renderer.js"></script>
   </body>
 </html>

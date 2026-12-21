@@ -1,3 +1,4 @@
+import { CacheTrace, confirmedAction, observeRpc, recordAttempt, recordAdmission, recordRunError, trace } from './rpc-usage';
 import { Buffer } from 'buffer';
 import {
   Connection,
@@ -178,7 +179,9 @@ export class RpcRequestRateLimiter {
     const task = this.sharedWaitQueue.then(async () => {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await this.sharedLimiter.wait(bucketName, options);
+          const result = await this.sharedLimiter.wait(bucketName, options);
+          recordAdmission((options as { metrics?: { method?: string } })?.metrics?.method);
+          return result;
         } catch (error) {
           const retryDelayMs = this.lockRetryDelaysMs[attempt];
           if (!isRpcLimiterLockContentionError(error) || retryDelayMs === undefined) throw error;
@@ -353,7 +356,7 @@ async function callRpcWithRateLimitRetry<T>(
   for (let attempt = 0; ; attempt++) {
     try {
       await limiter.wait(label, bucketName, method);
-      return await invoke();
+      return await (attempt ? trace({ retry: true }, invoke) : invoke());
     } catch (error) {
       const isRateLimit = isRpcRateLimitError(error);
       const isTransientTransport = isTransientRpcTransportError(error);
@@ -391,9 +394,10 @@ function createFailoverConnection(
   recordRpcCall?: (method: string, field: RpcCounterField) => void,
 ): Connection {
   const connectionConfig = { commitment: 'confirmed' as const, disableRetryOnRateLimit: true };
-  const primary = new Connection(primaryUrl, connectionConfig);
-  const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, connectionConfig) : null;
+  const primary = new Connection(primaryUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Primary') });
+  const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Fallback') }) : null;
   const limiter = new RpcRequestRateLimiter(getRequestsPerSecond, logger, useSharedLimiter, 'LM Market Bot', metricsProfile);
+  const metrics = new CacheTrace();
   const rpcReadCache = new Map<string, { expiresAt: number; value: unknown }>();
   type LatestBlockhashContextResult = RpcResponseAndContext<BlockhashWithExpiryBlockHeight>;
   const latestBlockhashCache = new Map<string, { expiresAt: number; result: LatestBlockhashContextResult }>();
@@ -557,9 +561,11 @@ function createFailoverConnection(
     const cached = latestBlockhashCache.get(key);
     if (cached && isLatestBlockhashUsable(cached, args)) {
       countRpcMethod(method, 'cache');
+      metrics.hit('Blockhash');
       return selectResult(cached.result);
     }
     if (cached) {
+      metrics.evict('Blockhash', key, 'Expired or unusable', cached.expiresAt);
       latestBlockhashCache.delete(key);
     }
 
@@ -573,7 +579,7 @@ function createFailoverConnection(
       return selectResult(result);
     }
 
-    const next = fetchLatestBlockhashContext(args)
+    const next = metrics.load('Blockhash', key, () => fetchLatestBlockhashContext(args))
       .then((result) => {
         latestBlockhashCache.set(key, { expiresAt: Date.now() + RPC_LATEST_BLOCKHASH_REUSE_MS, result });
         return result;
@@ -608,9 +614,11 @@ function createFailoverConnection(
     }
     const cached = rpcReadCache.get(key);
     if (!cached || cached.expiresAt <= Date.now()) {
+      if (cached) metrics.evict('RPC lookup', key, 'Expired', cached.expiresAt);
       rpcReadCache.delete(key);
       return undefined;
     }
+    metrics.hit('RPC lookup');
     return cached.value;
   };
 
@@ -664,76 +672,80 @@ function createFailoverConnection(
         const label = `Connection.${String(prop)}()`;
         const bucketName = prop === 'sendRawTransaction' ? 'tx:shared' : 'rpc:shared';
 
-        // Provider-aware dispatch: ask the shared limiter which provider to
-        // use, dispatch to that Connection, and on 429 report it back so the
-        // failed provider goes into cooldown. When the shared limiter is
-        // disabled, default to 'main' (existing behavior).
-        const sharedLimiter = limiter.getSharedLimiter();
-        let pickedProvider: 'main' | 'fallback' = 'main';
-        if (sharedLimiter) {
-          try {
-            const pick = await limiter.waitForProvider(label, bucketName, method);
-            if (pick) pickedProvider = pick.provider;
-          } catch (waitError) {
-            logger.warn(`Shared limiter wait failed for ${label}, defaulting to main.`, waitError);
+        const lookupKey = getCacheKey(method, args);
+        const dispatch = async () => {
+          // Provider-aware dispatch: ask the shared limiter which provider to
+          // use, dispatch to that Connection, and on 429 report it back so the
+          // failed provider goes into cooldown. When the shared limiter is
+          // disabled, default to 'main' (existing behavior).
+          const sharedLimiter = limiter.getSharedLimiter();
+          let pickedProvider: 'main' | 'fallback' = 'main';
+          if (sharedLimiter) {
+            try {
+              const pick = await limiter.waitForProvider(label, bucketName, method);
+              if (pick) pickedProvider = pick.provider;
+            } catch (waitError) {
+              logger.warn(`Shared limiter wait failed for ${label}, defaulting to main.`, waitError);
+            }
           }
-        }
 
-        const usePickedAsPrimary = pickedProvider === 'main';
-        const pickedTarget = usePickedAsPrimary ? target : (fallback ?? target);
-        const pickedValue = usePickedAsPrimary ? primaryValue : (typeof fallbackValue === 'function' ? fallbackValue : primaryValue);
-        const otherTarget = usePickedAsPrimary ? (fallback ?? target) : target;
-        const otherValue = usePickedAsPrimary
-          ? (typeof fallbackValue === 'function' ? fallbackValue : null)
-          : primaryValue;
-        const otherLabel = usePickedAsPrimary
-          ? `fallback Connection.${String(prop)}()`
-          : `main Connection.${String(prop)}()`;
+          const usePickedAsPrimary = pickedProvider === 'main';
+          const pickedTarget = usePickedAsPrimary ? target : (fallback ?? target);
+          const pickedValue = usePickedAsPrimary ? primaryValue : (typeof fallbackValue === 'function' ? fallbackValue : primaryValue);
+          const otherTarget = usePickedAsPrimary ? (fallback ?? target) : target;
+          const otherValue = usePickedAsPrimary
+            ? (typeof fallbackValue === 'function' ? fallbackValue : null)
+            : primaryValue;
+          const otherLabel = usePickedAsPrimary
+            ? `fallback Connection.${String(prop)}()`
+            : `main Connection.${String(prop)}()`;
 
-        try {
-          const result = await callRpcWithRateLimitRetry(
-            label,
-            () => pickedValue.apply(pickedTarget, args),
-            limiter,
-            logger,
-            bucketName,
-            method,
-          );
-          countRpcMethod(method, usePickedAsPrimary ? 'network' : 'fallback');
-          writeCachedRpcValue(method, args, result);
-          return result;
-        } catch (error) {
-          if (!otherTarget || otherTarget === pickedTarget || typeof otherValue !== 'function') {
+          try {
+            const result = await callRpcWithRateLimitRetry(
+              label,
+              () => pickedValue.apply(pickedTarget, args),
+              limiter,
+              logger,
+              bucketName,
+              method,
+            );
+            countRpcMethod(method, usePickedAsPrimary ? 'network' : 'fallback');
+            writeCachedRpcValue(method, args, result);
+            return result;
+          } catch (error) {
+            if (!otherTarget || otherTarget === pickedTarget || typeof otherValue !== 'function') {
+              const providerOutcome = getRpcProviderOutcome(error);
+              if (sharedLimiter && providerOutcome) {
+                await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited').catch(() => undefined);
+              }
+              throw error;
+            }
+            logger.warn(
+              `Provider ${pickedProvider} failed for ${label}, trying other provider.`,
+              error,
+            );
             const providerOutcome = getRpcProviderOutcome(error);
             if (sharedLimiter && providerOutcome) {
-              await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited').catch(() => undefined);
+              try {
+                await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited');
+              } catch (reportError) {
+                logger.warn(`Failed to record provider outcome for ${pickedProvider}.`, reportError);
+              }
             }
-            throw error;
+            const result = await callRpcWithRateLimitRetry(
+              otherLabel,
+              () => otherValue.apply(otherTarget, args),
+              limiter,
+              logger,
+              bucketName,
+              method,
+            );
+            countRpcMethod(method, usePickedAsPrimary ? 'fallback' : 'network');
+            writeCachedRpcValue(method, args, result);
+            return result;
           }
-          logger.warn(
-            `Provider ${pickedProvider} failed for ${label}, trying other provider.`,
-            error,
-          );
-          const providerOutcome = getRpcProviderOutcome(error);
-          if (sharedLimiter && providerOutcome) {
-            try {
-              await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited');
-            } catch (reportError) {
-              logger.warn(`Failed to record provider outcome for ${pickedProvider}.`, reportError);
-            }
-          }
-          const result = await callRpcWithRateLimitRetry(
-            otherLabel,
-            () => otherValue.apply(otherTarget, args),
-            limiter,
-            logger,
-            bucketName,
-            method,
-          );
-          countRpcMethod(method, usePickedAsPrimary ? 'fallback' : 'network');
-          writeCachedRpcValue(method, args, result);
-          return result;
-        }
+        };
+        return lookupKey ? metrics.load('RPC lookup', lookupKey, dispatch) : dispatch();
       };
     },
   }) as Connection;
@@ -2067,6 +2079,7 @@ function normalizeAssetRuleGroup(value: string | null | undefined, asset: string
 }
 
 export class LmMarketBot {
+  private readonly diagnostics = new CacheTrace();
   private legacyResources: ResourceConfig[];
   private trackedResources: ResourceConfig[];
   private resourceListResources: ResourceConfig[];
@@ -2202,33 +2215,60 @@ export class LmMarketBot {
     this.trackedResources = parseRuleResources(this.config.assetRules);
     this.statusResources = this.trackedResources;
     this.checkIntervalMs = this.config.checkIntervalMinutes * 60 * 1000;
+    for (const key of this.passiveOpenOrdersCache.keys()) this.diagnostics.evict('Passive orders', key, 'Apply settings');
     this.passiveOpenOrdersCache.clear();
+    for (const [key, entry] of this.marketLeaderCache) this.diagnostics.evict('Market leaders', key, 'Apply settings', entry.expiresAt);
     this.marketLeaderCache.clear();
+    if (this.marketLeaderThresholdsCache) this.diagnostics.evict('Thresholds', '', 'Apply settings', this.marketLeaderThresholdsCache.expiresAt);
     this.marketLeaderThresholdsCache = null;
+    for (const [key, entry] of this.marketOrderSnapshotCache) this.diagnostics.evict('Market snapshot', key, 'Apply settings', entry.expiresAt);
     this.marketOrderSnapshotCache.clear();
+    for (const [key, entry] of this.myOpenOrdersCache) this.diagnostics.evict('Own orders', key, 'Apply settings', entry.expiresAt);
     this.myOpenOrdersCache.clear();
+    for (const [key, entry] of this.walletBalanceCache) this.diagnostics.evict('Token balance', key, 'Apply settings', entry.expiresAt);
     this.walletBalanceCache.clear();
+    for (const [key, entry] of this.localMarketSellContextCache) this.diagnostics.evict('Sell context', key, 'Apply settings', entry.expiresAt);
     this.localMarketSellContextCache.clear();
+    for (const [key, entry] of this.localMarketBuyContextCache) this.diagnostics.evict('Buy context', key, 'Apply settings', entry.expiresAt);
     this.localMarketBuyContextCache.clear();
+    for (const [key, entry] of this.starbasePlayerCache) this.diagnostics.evict('Starbase player', key, 'Apply settings', entry.expiresAt);
     this.starbasePlayerCache.clear();
+    for (const [key, entry] of this.cargoPodCache) this.diagnostics.evict('Cargo pods', key, 'Apply settings', entry.expiresAt);
     this.cargoPodCache.clear();
+    for (const [key, entry] of this.cargoPodTokenInventoryCache) this.diagnostics.evict('Cargo inventory', key, 'Apply settings', entry.expiresAt);
     this.cargoPodTokenInventoryCache.clear();
+    if (this.solBalanceCache) this.diagnostics.evict('SOL', '', 'Apply settings', this.solBalanceCache.expiresAt);
     this.solBalanceCache = null;
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Apply settings');
+  }
+
+  private invalidateCertificateBalances(mint: PublicKey, cargoPod: PublicKey) {
+    const key = mint.toBase58() + ':' + TOKEN_2022_PROGRAM_ID.toBase58();
+    const pod = cargoPod.toBase58();
+    const balance = this.walletBalanceCache.get(key);
+    const inventory = this.cargoPodTokenInventoryCache.get(pod);
+    if (balance) this.diagnostics.evict('Token balance', key, 'Certificate change', balance.expiresAt);
+    if (inventory) this.diagnostics.evict('Cargo inventory', pod, 'Certificate change', inventory.expiresAt);
+    this.walletBalanceCache.delete(key);
+    this.cargoPodTokenInventoryCache.delete(pod);
   }
 
   private invalidateMarketLeaderCacheForMint(mint: string) {
     for (const key of this.marketLeaderCache.keys()) {
       if (key === mint || key.startsWith(`${mint}:`)) {
+        if (this.marketLeaderCache.has(key)) this.diagnostics.evict('Market leaders', key, 'Order change', this.marketLeaderCache.get(key)?.expiresAt);
         this.marketLeaderCache.delete(key);
       }
     }
+    if (this.marketOrderSnapshotCache.has(mint)) this.diagnostics.evict('Market snapshot', mint, 'Order change', this.marketOrderSnapshotCache.get(mint)?.expiresAt);
     this.marketOrderSnapshotCache.delete(mint);
+    if (this.myOpenOrdersCache.has(mint)) this.diagnostics.evict('Own orders', mint, 'Order change', this.myOpenOrdersCache.get(mint)?.expiresAt);
     this.myOpenOrdersCache.delete(mint);
-    this.statusSnapshotCache = null;
+    this.invalidateStatusSnapshotCache('Order change');
   }
 
-  private invalidateStatusSnapshotCache() {
+  private invalidateStatusSnapshotCache(reason = 'Rerun complete') {
+    if (this.statusSnapshotCache) this.diagnostics.evict('Status', '', reason, this.statusSnapshotCache.expiresAt);
     this.statusSnapshotCache = null;
   }
 
@@ -2241,7 +2281,7 @@ export class LmMarketBot {
     this.state = await this.loadState();
     this.running = true;
     this.startedAt = new Date().toISOString();
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Start');
     await this.appendLog({ event: 'START', message: `Bot started for wallet ${this.wallet.publicKey.toBase58()}` });
 
     this.logger.info(`Hot wallet: ${this.wallet.publicKey.toBase58()}`);
@@ -2262,7 +2302,7 @@ export class LmMarketBot {
 
   async stop(): Promise<void> {
     this.running = false;
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Stop');
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
@@ -2281,9 +2321,12 @@ export class LmMarketBot {
   }
 
   async getStatusSnapshot(): Promise<BotStatusSnapshot> {
-    if (this.statusSnapshotCache && Date.now() < this.statusSnapshotCache.expiresAt) return this.statusSnapshotCache.snapshot;
+    if (this.statusSnapshotCache && Date.now() < this.statusSnapshotCache.expiresAt) {
+      this.diagnostics.hit('Status');
+      return this.statusSnapshotCache.snapshot;
+    }
     if (this.statusSnapshotInFlight) return await this.statusSnapshotInFlight;
-    const pending = this.buildStatusSnapshot().finally(() => {
+    const pending = this.diagnostics.load('Status', '', () => this.buildStatusSnapshot()).finally(() => {
       if (this.statusSnapshotInFlight === pending) this.statusSnapshotInFlight = null;
     });
     this.statusSnapshotInFlight = pending;
@@ -2522,10 +2565,11 @@ export class LmMarketBot {
     const cacheKey = cargoPod.toBase58();
     const cached = this.cargoPodTokenInventoryCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Cargo inventory');
       return cached.promise;
     }
 
-    const promise = (async () => {
+    const promise = this.diagnostics.load('Cargo inventory', cacheKey, async () => {
       const inventory = new Map<string, CargoPodTokenAccountInfo>();
       const tokenAccounts = await this.connection.getParsedTokenAccountsByOwner(cargoPod, { programId: TOKEN_PROGRAM_ID });
       for (const tokenAccount of tokenAccounts.value) {
@@ -2547,7 +2591,8 @@ export class LmMarketBot {
         });
       }
       return inventory;
-    })().catch((err) => {
+    }).catch((err) => {
+      if (this.cargoPodTokenInventoryCache.has(cacheKey)) this.diagnostics.evict('Cargo inventory', cacheKey, 'Failed read', this.cargoPodTokenInventoryCache.get(cacheKey)?.expiresAt);
       this.cargoPodTokenInventoryCache.delete(cacheKey);
       this.logger.warn(`Failed to fetch cargo pod token inventory for ${cacheKey}`, err);
       throw err;
@@ -2663,6 +2708,7 @@ export class LmMarketBot {
     for (const url of urls) {
       for (let attempt = 0; ; attempt++) {
         try {
+          recordAttempt(method, url !== this.config.rpcUrl, attempt > 0);
           const response = await fetch(url, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -3093,17 +3139,18 @@ export class LmMarketBot {
     const cacheKey = starbasePlayer.toBase58();
     const cached = this.cargoPodCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Cargo pods');
       return cached.promise;
     }
 
-    const promise = (async () => {
+    const promise = this.diagnostics.load('Cargo pods', cacheKey, async () => {
       const accounts = await this.connection.getProgramAccounts(CARGO_PROGRAM_ID, {
         commitment: 'confirmed',
         filters: [{ memcmp: { offset: CARGO_POD_AUTHORITY_OFFSET, bytes: starbasePlayer.toBase58() } }],
         dataSlice: { offset: 0, length: 0 },
       });
       return accounts.map((account) => account.pubkey);
-    })().catch((err) => {
+    }).catch((err) => {
       this.logger.warn(`Failed to resolve cargo pods for starbasePlayer ${starbasePlayer.toBase58()}`, err);
       return [];
     });
@@ -3130,10 +3177,11 @@ export class LmMarketBot {
     const cacheKey = `${ownerProfile}:${starbase.publicKey}`;
     const cached = this.starbasePlayerCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Starbase player');
       return cached.promise;
     }
 
-    const promise = (async () => {
+    const promise = this.diagnostics.load('Starbase player', cacheKey, async () => {
       const ownerProfileKey = new PublicKey(ownerProfile);
       const starbaseKey = new PublicKey(starbase.publicKey);
       const accounts = await this.connection.getProgramAccounts(SAGE_PROGRAM_ID, {
@@ -3145,7 +3193,7 @@ export class LmMarketBot {
         dataSlice: { offset: 0, length: 0 },
       });
       return accounts[0]?.pubkey ?? null;
-    })().catch((err) => {
+    }).catch((err) => {
       this.logger.warn(`Failed to resolve starbasePlayer for ${starbaseName}`, err);
       return null;
     });
@@ -3164,76 +3212,79 @@ export class LmMarketBot {
     const cacheKey = `${rule.starbase}:${rawResource.mint.toBase58()}`;
     const cached = this.localMarketSellContextCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Sell context');
       return cached.context;
     }
 
-    const starbaseEntry = findStarbaseRegistryEntry(rule.starbase);
-    const starbasePlayer = await this.getStarbasePlayer(rule.starbase);
-    const cargoToken = await this.getStarbaseCargoPodTokenAccount(rule, rawResource);
-    if (!starbaseEntry || !starbasePlayer || !cargoToken) {
-      this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
-      return null;
-    }
+    return this.diagnostics.load('Sell context', cacheKey, async () => {
+      const starbaseEntry = findStarbaseRegistryEntry(rule.starbase);
+      const starbasePlayer = await this.getStarbasePlayer(rule.starbase);
+      const cargoToken = await this.getStarbaseCargoPodTokenAccount(rule, rawResource);
+      if (!starbaseEntry || !starbasePlayer || !cargoToken) {
+        this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
+        return null;
+      }
 
-    const starbase = new PublicKey(starbaseEntry.publicKey);
-    const starbaseAccount = await this.sageProgram.account.starbase.fetch(starbase);
-    const gameId = starbaseAccount.gameId as PublicKey;
-    const gameAccount = await this.sageProgram.account.game.fetch(gameId);
-    const gameState = gameAccount.gameState as PublicKey;
-    const certificateMint = findCertificateMintAddress(
-      this.sageProgram,
-      starbase,
-      rawResource.mint,
-      Number(starbaseAccount.seqId),
-    )[0];
-    const cargoType = CargoType.findAddress(this.cargoProgram, CARGO_STATS_DEFINITION, rawResource.mint, 0)[0];
-    const certificateTokenAccount = await getAssociatedTokenAddress(
-      certificateMint,
-      this.wallet.publicKey,
-      false,
-      TOKEN_2022_PROGRAM_ID,
-    );
-    const starbaseCargoTokenAccount = await getAssociatedTokenAddress(rawResource.mint, starbase, true);
-    const profileFaction = ProfileFactionAccount.findAddress(
-      this.profileFactionProgram,
-      new PublicKey(this.config.ownerProfile),
-    )[0];
-    const profileFactionAccount = await this.connection.getAccountInfo(profileFaction, 'confirmed');
-    if (!profileFactionAccount || !profileFactionAccount.owner.equals(PROFILE_FACTION_PROGRAM_ID)) {
-      const owner = profileFactionAccount?.owner.toBase58() ?? 'missing';
-      this.logger.warn(
-        `OWNER_PROFILE faction account ${profileFaction.toBase58()} is ${owner}; expected ${PROFILE_FACTION_PROGRAM_ID.toBase58()}. Cannot mint local-market certificates.`,
+      const starbase = new PublicKey(starbaseEntry.publicKey);
+      const starbaseAccount = await this.sageProgram.account.starbase.fetch(starbase);
+      const gameId = starbaseAccount.gameId as PublicKey;
+      const gameAccount = await this.sageProgram.account.game.fetch(gameId);
+      const gameState = gameAccount.gameState as PublicKey;
+      const certificateMint = findCertificateMintAddress(
+        this.sageProgram,
+        starbase,
+        rawResource.mint,
+        Number(starbaseAccount.seqId),
+      )[0];
+      const cargoType = CargoType.findAddress(this.cargoProgram, CARGO_STATS_DEFINITION, rawResource.mint, 0)[0];
+      const certificateTokenAccount = await getAssociatedTokenAddress(
+        certificateMint,
+        this.wallet.publicKey,
+        false,
+        TOKEN_2022_PROGRAM_ID,
       );
-      this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
-      return null;
-    }
-    const profileKeyIndex = await this.resolveOwnerProfileKeyIndex();
-    if (profileKeyIndex === null) {
-      this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
-      return null;
-    }
+      const starbaseCargoTokenAccount = await getAssociatedTokenAddress(rawResource.mint, starbase, true);
+      const profileFaction = ProfileFactionAccount.findAddress(
+        this.profileFactionProgram,
+        new PublicKey(this.config.ownerProfile),
+      )[0];
+      const profileFactionAccount = await this.connection.getAccountInfo(profileFaction, 'confirmed');
+      if (!profileFactionAccount || !profileFactionAccount.owner.equals(PROFILE_FACTION_PROGRAM_ID)) {
+        const owner = profileFactionAccount?.owner.toBase58() ?? 'missing';
+        this.logger.warn(
+          `OWNER_PROFILE faction account ${profileFaction.toBase58()} is ${owner}; expected ${PROFILE_FACTION_PROGRAM_ID.toBase58()}. Cannot mint local-market certificates.`,
+        );
+        this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
+        return null;
+      }
+      const profileKeyIndex = await this.resolveOwnerProfileKeyIndex();
+      if (profileKeyIndex === null) {
+        this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(null));
+        return null;
+      }
 
-    const context: LocalMarketSellContext = {
-      rawResource,
-      certificateResource: {
-        name: rawResource.name,
-        mint: certificateMint,
-      },
-      starbase,
-      starbasePlayer,
-      cargoPod: cargoToken.cargoPod,
-      cargoTokenAccount: cargoToken.tokenAccount,
-      starbaseCargoTokenAccount,
-      cargoType,
-      certificateMint,
-      certificateTokenAccount,
-      gameId,
-      gameState,
-      profileFaction,
-      profileKeyIndex,
-    };
-    this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(context));
-    return context;
+      const context: LocalMarketSellContext = {
+        rawResource,
+        certificateResource: {
+          name: rawResource.name,
+          mint: certificateMint,
+        },
+        starbase,
+        starbasePlayer,
+        cargoPod: cargoToken.cargoPod,
+        cargoTokenAccount: cargoToken.tokenAccount,
+        starbaseCargoTokenAccount,
+        cargoType,
+        certificateMint,
+        certificateTokenAccount,
+        gameId,
+        gameState,
+        profileFaction,
+        profileKeyIndex,
+      };
+      this.localMarketSellContextCache.set(cacheKey, this.makeLocalMarketSellContextEntry(context));
+      return context;
+    });
   }
 
   private makeLocalMarketSellContextEntry(
@@ -3262,32 +3313,35 @@ export class LmMarketBot {
     const cacheKey = `${rule.starbase}:${rawResource.mint.toBase58()}`;
     const cached = this.localMarketBuyContextCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Buy context');
       return cached.context;
     }
 
-    const starbaseEntry = findStarbaseRegistryEntry(rule.starbase);
-    if (!starbaseEntry) {
-      this.localMarketBuyContextCache.set(cacheKey, this.makeLocalMarketBuyContextEntry(null));
-      return null;
-    }
+    return this.diagnostics.load('Buy context', cacheKey, async () => {
+      const starbaseEntry = findStarbaseRegistryEntry(rule.starbase);
+      if (!starbaseEntry) {
+        this.localMarketBuyContextCache.set(cacheKey, this.makeLocalMarketBuyContextEntry(null));
+        return null;
+      }
 
-    const starbase = new PublicKey(starbaseEntry.publicKey);
-    const starbaseAccount = await this.sageProgram.account.starbase.fetch(starbase);
-    const certificateMint = findCertificateMintAddress(
-      this.sageProgram,
-      starbase,
-      rawResource.mint,
-      Number(starbaseAccount.seqId),
-    )[0];
+      const starbase = new PublicKey(starbaseEntry.publicKey);
+      const starbaseAccount = await this.sageProgram.account.starbase.fetch(starbase);
+      const certificateMint = findCertificateMintAddress(
+        this.sageProgram,
+        starbase,
+        rawResource.mint,
+        Number(starbaseAccount.seqId),
+      )[0];
 
-    const context: LocalMarketBuyContext = {
-      certificateResource: {
-        name: rawResource.name,
-        mint: certificateMint,
-      },
-    };
-    this.localMarketBuyContextCache.set(cacheKey, this.makeLocalMarketBuyContextEntry(context));
-    return context;
+      const context: LocalMarketBuyContext = {
+        certificateResource: {
+          name: rawResource.name,
+          mint: certificateMint,
+        },
+      };
+      this.localMarketBuyContextCache.set(cacheKey, this.makeLocalMarketBuyContextEntry(context));
+      return context;
+    });
   }
 
   private makeLocalMarketBuyContextEntry(
@@ -3370,8 +3424,7 @@ export class LmMarketBot {
     }
 
     const sig = await this.signAndSend(transaction);
-    this.walletBalanceCache.delete(`${context.certificateMint.toBase58()}:${TOKEN_2022_PROGRAM_ID.toBase58()}`);
-    this.cargoPodTokenInventoryCache.delete(context.cargoPod.toBase58());
+    this.invalidateCertificateBalances(context.certificateMint, context.cargoPod);
 
     await this.appendLog({
       event: 'MINT_CERTIFICATES',
@@ -3442,6 +3495,7 @@ export class LmMarketBot {
   }
 
   private async appendLog(event: Record<string, unknown>) {
+    if (event.event === 'ERROR') recordRunError();
     const payload = { timestamp: new Date().toISOString(), ...event };
     const write = this.activityLogWriteQueue.then(() =>
       appendBoundedJsonLine(this.logFilePath, payload, ACTIVITY_LOG_MAX_BYTES, LOG_RETAINED_FILES));
@@ -3515,11 +3569,12 @@ export class LmMarketBot {
   private async getSolBalance(options?: { refresh?: boolean }): Promise<number> {
     const cached = this.solBalanceCache;
     if (!options?.refresh && cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('SOL');
       return cached.promise;
     }
 
     const fallback = cached?.promise;
-    const promise = (async () => {
+    const promise = this.diagnostics.load('SOL', '', async () => {
       try {
         const solLamports = await this.connection.getBalance(this.wallet.publicKey, 'confirmed');
         return solLamports / 1e9;
@@ -3527,7 +3582,7 @@ export class LmMarketBot {
         this.logger.warn('Failed to fetch SOL balance', err);
         return fallback ? await fallback.catch(() => 0) : 0;
       }
-    })();
+    }, options?.refresh);
 
     this.solBalanceCache = {
       expiresAt: Date.now() + SOL_BALANCE_CACHE_TTL_MS,
@@ -3545,12 +3600,13 @@ export class LmMarketBot {
     const mintKey = `${mint.toBase58()}:${tokenProgramId.toBase58()}`;
     const cached = this.walletBalanceCache.get(mintKey);
     if (!options?.refresh && cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Token balance');
       return cached.promise;
     }
 
     const ata = await getAssociatedTokenAddress(mint, this.wallet.publicKey, false, tokenProgramId);
     const fallback = cached?.promise;
-    const promise = (async () => {
+    const promise = this.diagnostics.load('Token balance', mintKey, async () => {
       try {
         const balance = await this.connection.getTokenAccountBalance(ata);
         const amount = Number(balance.value.amount ?? '0');
@@ -3564,7 +3620,7 @@ export class LmMarketBot {
         this.logger.warn(`Failed to fetch ${resourceName} balance`, err);
         return fallback ? await fallback.catch(() => 0) : 0;
       }
-    })();
+    }, options?.refresh);
 
     this.walletBalanceCache.set(mintKey, {
       expiresAt: Date.now() + WALLET_TOKEN_BALANCE_CACHE_TTL_MS,
@@ -3621,6 +3677,7 @@ export class LmMarketBot {
     if (confirmation.value.err) {
       throw new Error(`Transaction ${signature} failed during confirmation: ${JSON.stringify(confirmation.value.err)}`);
     }
+    confirmedAction();
     return signature;
   }
 
@@ -4038,12 +4095,14 @@ export class LmMarketBot {
     const mintKey = resource.mint.toBase58();
     const cached = this.myOpenOrdersCache.get(mintKey);
     if (!options.refresh && cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Own orders');
       return cached.promise;
     }
 
-    const promise = this.gm
-      .getOpenOrdersForPlayerAndAsset(this.connection, this.wallet.publicKey, resource.mint, GM_PROGRAM_ID)
+    const promise = this.diagnostics.load('Own orders', mintKey, () => this.gm
+      .getOpenOrdersForPlayerAndAsset(this.connection, this.wallet.publicKey, resource.mint, GM_PROGRAM_ID), options?.refresh)
       .catch((error) => {
+        if (this.myOpenOrdersCache.has(mintKey)) this.diagnostics.evict('Own orders', mintKey, 'Failed read', this.myOpenOrdersCache.get(mintKey)?.expiresAt);
         this.myOpenOrdersCache.delete(mintKey);
         throw error;
       });
@@ -4063,10 +4122,11 @@ export class LmMarketBot {
     const mintKey = resource.mint.toBase58();
     const cached = this.marketOrderSnapshotCache.get(mintKey);
     if (!options.refresh && cached && cached.expiresAt > Date.now()) {
+      this.diagnostics.hit('Market snapshot');
       return cached.promise;
     }
 
-    const promise = (async () => {
+    const promise = this.diagnostics.load('Market snapshot', mintKey, async () => {
       const allOrdersRaw = await this.gm.getOpenOrdersForAsset(this.connection, resource.mint, GM_PROGRAM_ID);
       const myOrdersRaw = await this.readMyOpenOrdersForResource(resource, options);
       try {
@@ -4075,7 +4135,8 @@ export class LmMarketBot {
         this.logger.warn(`Failed to cache market leader data for ${resource.name}:`, error);
       }
       return { allOrdersRaw, myOrdersRaw };
-    })().catch((error) => {
+    }, options?.refresh).catch((error) => {
+      if (this.marketOrderSnapshotCache.has(mintKey)) this.diagnostics.evict('Market snapshot', mintKey, 'Failed read', this.marketOrderSnapshotCache.get(mintKey)?.expiresAt);
       this.marketOrderSnapshotCache.delete(mintKey);
       throw error;
     });
@@ -5065,6 +5126,7 @@ export class LmMarketBot {
   }
 
   private async runCycle() {
+    for (const key of this.passiveOpenOrdersCache.keys()) this.diagnostics.evict('Passive orders', key, 'Cycle start');
     this.passiveOpenOrdersCache.clear();
 
     if (this.config.assetRules.length > 0) {
@@ -5169,12 +5231,15 @@ export class LmMarketBot {
         if (target.passiveCache) {
           const cached = this.passiveOpenOrdersCache.get(this.getOpenOrderTargetCacheKey(target));
           if (cached) {
+            this.diagnostics.hit('Passive orders');
             openOrders = cached.map((order) => ({ ...order }));
           }
         }
 
         if (!openOrders) {
-          const myOrdersRaw = await this.readMyOpenOrdersForResource(resource);
+          const myOrdersRaw = await (target.passiveCache
+            ? this.diagnostics.load('Passive orders', this.getOpenOrderTargetCacheKey(target), () => this.readMyOpenOrdersForResource(resource))
+            : this.readMyOpenOrdersForResource(resource));
 
           openOrders = [];
           for (const order of myOrdersRaw) {
@@ -5334,10 +5399,11 @@ export class LmMarketBot {
 
   private async getCachedRelevantBadgeThresholds(): Promise<Map<string, { buy: number; sell: number }>> {
     if (this.marketLeaderThresholdsCache && Date.now() < this.marketLeaderThresholdsCache.expiresAt) {
+      this.diagnostics.hit('Thresholds');
       return this.marketLeaderThresholdsCache.promise;
     }
 
-    const promise = this.getRelevantBadgeThresholds().catch((error) => {
+    const promise = this.diagnostics.load('Thresholds', '', () => this.getRelevantBadgeThresholds()).catch((error) => {
       this.marketLeaderThresholdsCache = null;
       throw error;
     });
@@ -5393,6 +5459,7 @@ export class LmMarketBot {
     for (const [marketKey, mintOrders] of byMarket.entries()) {
       const cached = this.marketLeaderCache.get(marketKey);
       if (!cached || Date.now() >= cached.expiresAt) {
+        this.diagnostics.load('Market leaders', marketKey, () => undefined);
         const visibleBuyPrices = mintOrders.filter((order) => order.side === 'buy').map((order) => order.price);
         const visibleSellPrices = mintOrders.filter((order) => order.side === 'sell').map((order) => order.price);
         const visibleBestBuyPrice = visibleBuyPrices.length ? Math.max(...visibleBuyPrices) : null;
@@ -5418,6 +5485,7 @@ export class LmMarketBot {
         continue;
       }
 
+      this.diagnostics.hit('Market leaders');
       for (const order of mintOrders) {
         if (order.side === 'buy' && cached.bestBuyPrice !== null && Math.abs(order.price - cached.bestBuyPrice) < ORDER_PRICE_EPSILON) {
           order.marketLeader = 'hb';
@@ -5501,9 +5569,8 @@ export class LmMarketBot {
     }
 
     const tx = await this.signAndSend(transaction);
-    this.walletBalanceCache.delete(`${context.certificateMint.toBase58()}:${TOKEN_2022_PROGRAM_ID.toBase58()}`);
-    this.cargoPodTokenInventoryCache.delete(context.cargoPod.toBase58());
-    this.invalidateStatusSnapshotCache();
+    this.invalidateCertificateBalances(context.certificateMint, context.cargoPod);
+    this.invalidateStatusSnapshotCache('Redemption');
 
     await this.appendLog({
       event: 'REDEEM_CERTIFICATES',
@@ -5699,7 +5766,7 @@ export class LmMarketBot {
     this.currentCycleStats = stats;
 
     try {
-      await this.runCycle();
+      await trace({ trigger: 'Trading cycle' }, () => this.runCycle());
     } catch (err) {
       this.logger.error('Cycle failed:', err);
       await this.appendLog({ event: 'ERROR', message: (err as Error).message });
@@ -5713,7 +5780,7 @@ export class LmMarketBot {
     const nextDelayMs = this.getNextCycleDelayMs(stats);
     this.nextCycleDelayMinutes = Math.max(1, Math.round(nextDelayMs / 60_000));
     await this.appendCycleCompletionLog(stats, nextDelayMs, this.lastCycleDurationMs);
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Cycle end');
 
     if (!this.running) {
       return;

@@ -131,6 +131,7 @@ const {
   writeStateSync: writeRpcLimiterStateSync,
   bumpRevision: bumpRpcLimiterRevision,
 } = require('rpc_limiter/dist/state');
+const usage = require('../dist/rpc-usage');
 const { LmMarketBot, buildBotConfig, getEditableConfigFromEnv, EDITABLE_CONFIG_KEYS } = require('../dist/bot');
 const {
   isTrustedIpcEvent,
@@ -822,6 +823,7 @@ async function stopBot() {
     return;
   }
   await bot.stop();
+  void usage.flushUsage();
   botRunning = false;
   bot = null;
   lastSuccessfulStatusSnapshot = null;
@@ -870,7 +872,7 @@ async function rerunAssetGroups(newConfig, assets) {
     if (!requestedKeys.has(String(asset).toLowerCase())) {
       continue;
     }
-    await bot.processAssetRuleGroup({ asset, rules });
+    await usage.assetRun(asset, () => bot.processAssetRuleGroup({ asset, rules }));
   }
 
   if (typeof bot.invalidateStatusSnapshotCache === 'function') {
@@ -1007,7 +1009,7 @@ handleTrusted('bot:cancel-order', async (_event, payload) => {
   }
 
   try {
-    return await bot.cancelActiveOrderForRule(asset, starbase, side);
+    return await usage.trace({ trigger: 'Manual cancel' }, () => bot.cancelActiveOrderForRule(asset, starbase, side));
   } catch (err) {
     logger.error(`Cancel order failed for ${asset} [${side}]:`, err);
     return {
@@ -1020,13 +1022,15 @@ handleTrusted('bot:cancel-order', async (_event, payload) => {
   }
 });
 
-handleTrusted('bot:rerun-assets', async (_event, assets) => {
+handleTrusted('bot:rerun-assets', async (_event, assets, signals) => {
   if (!bot || !botRunning) {
     return { ok: false, status: 'bot_not_running' };
   }
 
-  const newConfig = await applyRunningSettingsToBot();
-  return rerunAssetGroups(newConfig, validateAssetList(assets));
+  return usage.autoBatch(signals, async () => {
+    const newConfig = await applyRunningSettingsToBot();
+    return rerunAssetGroups(newConfig, validateAssetList(assets));
+  });
 });
 
 handleTrusted('bot:redeem-certificate', async (_event, payload) => {
@@ -1038,7 +1042,7 @@ handleTrusted('bot:redeem-certificate', async (_event, payload) => {
   }
 
   try {
-    return await bot.redeemCertificateForRule(asset, starbase);
+    return await usage.trace({ trigger: 'Certificate redemption' }, () => bot.redeemCertificateForRule(asset, starbase));
   } catch (err) {
     logger.error(`Redeem certificate failed for ${asset} at ${starbase || 'any starbase'}:`, err);
     return {
@@ -1064,7 +1068,7 @@ handleTrusted('crew-deposit:status', async () => {
   }
 
   try {
-    return await bot.getCrewDepositStatus();
+    return await usage.trace({ trigger: 'Crew status' }, () => bot.getCrewDepositStatus());
   } catch (err) {
     logger.error('Crew deposit status failed:', err);
     return {
@@ -1093,7 +1097,7 @@ handleTrusted('crew-deposit:run', async (_event, payload) => {
   }
 
   try {
-    return await bot.depositCrewToGame(count, batchSize);
+    return await usage.trace({ trigger: 'Crew deposit' }, () => bot.depositCrewToGame(count, batchSize));
   } catch (err) {
     logger.error('Crew deposit failed:', err);
     return {
@@ -1106,7 +1110,11 @@ handleTrusted('crew-deposit:run', async (_event, payload) => {
   }
 });
 
-handleTrusted('bot:status', async () => {
+handleTrusted('bot:rpc-usage', async (_event, day) => ({
+  ...await usage.readUsage(day), profile: _profileName || 'Default',
+}));
+
+handleTrusted('bot:status', async (_event, scheduled) => {
   if (!bot) {
     lastSuccessfulStatusSnapshot = null;
     return getEmptyStatusSnapshot(false);
@@ -1114,7 +1122,7 @@ handleTrusted('bot:status', async () => {
 
   try {
     const snapshot = buildAuthoritativeStatusSnapshot(
-      await bot.getStatusSnapshot(),
+      await usage.trace({ trigger: scheduled === true ? 'Status poll' : 'UI status' }, () => bot.getStatusSnapshot()),
       botRunning,
     );
     lastSuccessfulStatusSnapshot = snapshot;
@@ -1162,6 +1170,7 @@ app.whenReady().then(async () => {
   const powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
   console.log(`[LM] prevent-app-suspension blocker=${powerSaveBlockerId} active=${powerSaveBlocker.isStarted(powerSaveBlockerId)}`)
 
+  usage.startUsage(app.getPath('userData'));
   installApplicationMenu();
   createWindow();
 
@@ -1184,6 +1193,7 @@ app.on('before-quit', async (event) => {
     try {
       await stopBot();
     } finally {
+      await usage.flushUsage();
       app.exit(0);
     }
   }
