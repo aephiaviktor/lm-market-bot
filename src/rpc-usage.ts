@@ -56,7 +56,7 @@ export function recordAttempt(name:unknown, fallback:boolean, retry?:boolean) {
     add('Trigger', ctx.trigger ?? 'Manual / other', values);
     add('Method', method, values);
     const purpose = das ? 'Crew assets (DAS)' : /^(sendTransaction|getLatestBlockhash|getSignatureStatuses|getBlockHeight|simulateTransaction)$/.test(method)
-      ? 'Transaction / confirmation' : /Balance|TokenAccountsByOwner/.test(method) ? 'Balances / inventory'
+      ? 'Transaction / confirmation' : /Balance|TokenAccountsByOwner|^getMultipleAccounts$/.test(method) ? 'Balances / inventory'
       : method === 'getProgramAccounts' ? 'Program scans' : method === 'getSlot' ? 'Slot context' : 'Other reads';
     add('Purpose', purpose, values);
     if (ctx.run) {

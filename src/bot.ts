@@ -1,3 +1,4 @@
+import { statusBalanceReader } from './status-balances';
 import { CacheTrace, confirmedAction, observeRpc, recordAttempt, recordAdmission, recordRunError, trace } from './rpc-usage';
 import { Buffer } from 'buffer';
 import {
@@ -2332,8 +2333,11 @@ export class LmMarketBot {
     const wallet = this.wallet.publicKey.toBase58();
 
     const solBalance = await this.getSolBalance();
-    const atlasBalance = await this.getWalletBalanceForMint(QUOTE_ATLAS_MINT, 'ATLAS');
-    const usdcBalance = await this.getWalletBalanceForMint(QUOTE_USDC_MINT, 'USDC');
+    const statusRead = statusBalanceReader(this.connection, this.wallet.publicKey);
+    const [atlasBalance, usdcBalance] = await Promise.all([
+      this.getWalletBalanceForMint(QUOTE_ATLAS_MINT, 'ATLAS', { statusRead }),
+      this.getWalletBalanceForMint(QUOTE_USDC_MINT, 'USDC', { statusRead }),
+    ]);
 
     const inventory = await this.buildInventorySnapshot();
     const certificates = await this.buildCertificateSnapshot();
@@ -2478,7 +2482,8 @@ export class LmMarketBot {
 
   private async buildCertificateSnapshot(): Promise<BotCertificateStatus[]> {
     const seen = new Set<string>();
-    const rows: BotCertificateStatus[] = [];
+    const reads: Array<() => Promise<BotCertificateStatus>> = [];
+    const statusRead = statusBalanceReader(this.connection, this.wallet.publicKey);
 
     for (const rule of getCertificateSnapshotRules(this.config.assetRules)) {
       const rawResource = resolveResourceForRule(rule);
@@ -2500,7 +2505,7 @@ export class LmMarketBot {
         false,
         TOKEN_2022_PROGRAM_ID,
       );
-      rows.push({
+      reads.push(async () => ({
         starbase: rule.starbase,
         asset: getResourceLabel(rawResource),
         ruleAsset: rule.asset,
@@ -2508,11 +2513,13 @@ export class LmMarketBot {
         certificateMint,
         certificateTokenAccount: certificateTokenAccount.toBase58(),
         balance: await this.getWalletBalanceForMint(certificateMintKey, rawResource.name, {
+          statusRead,
           tokenProgramId: TOKEN_2022_PROGRAM_ID,
         }),
-      });
+      }));
     }
 
+    const rows = await Promise.all(reads.map(read => read()));
     return rows.sort((a, b) => {
       const starbaseCompare = compareStarbaseLabels(a.starbase, b.starbase);
       if (starbaseCompare !== 0) {
@@ -3589,7 +3596,7 @@ export class LmMarketBot {
   private async getWalletBalanceForMint(
     mint: PublicKey,
     resourceName: string,
-    options?: { refresh?: boolean; tokenProgramId?: PublicKey },
+    options?: { refresh?: boolean; statusRead?: ReturnType<typeof statusBalanceReader>; tokenProgramId?: PublicKey },
   ): Promise<number> {
     const tokenProgramId = options?.tokenProgramId ?? TOKEN_PROGRAM_ID;
     const mintKey = `${mint.toBase58()}:${tokenProgramId.toBase58()}`;
@@ -3603,7 +3610,9 @@ export class LmMarketBot {
     const fallback = cached?.promise;
     const promise = this.diagnostics.load('Token balance', mintKey, async () => {
       try {
-        const balance = await this.connection.getTokenAccountBalance(ata);
+        const balance = options?.statusRead
+          ? await options.statusRead(ata, mint, tokenProgramId)
+          : await this.connection.getTokenAccountBalance(ata);
         const amount = Number(balance.value.amount ?? '0');
         const decimals = balance.value.decimals ?? 0;
         return amount / 10 ** decimals;
