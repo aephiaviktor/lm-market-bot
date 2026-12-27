@@ -30,7 +30,7 @@ function stateFixture() {
   };
 }
 
-test('only the literal fallback role selects fallback', () => {
+test('only explicit fallback roles select alternate slots', () => {
   assert.equal(resolveProviderRole('fallback'), 'fallback');
   for (const value of [undefined, null, '', 'main', 'true', true, false, 'unexpected']) {
     assert.equal(resolveProviderRole(value), 'main');
@@ -269,4 +269,20 @@ test('settings application never returns or copies credentials into diagnostics 
   });
   assert.deepEqual(result2, { role: 'main', action: 'updated' });
   assert.equal(JSON.stringify(result2).includes(secret), false);
+});
+
+test('second fallback can be set and cleared without touching the other slots', () => {
+  const state = stateFixture();
+  const before = structuredClone(state.providers);
+  const input = { providerRole: 'fallback2', rpcUrl: 'https://third.invalid/?api-key=private',
+    rpcRequestsPerSecond: '10', txRequestsPerSecond: '1' };
+  assert.deepEqual(applyRpcLimiterSettings(state, input), { role: 'fallback2', action: 'updated' });
+  assert.equal(state.providers.fallback2.apiKey, 'private');
+  assert.deepEqual(state.providers.main, before.main);
+  assert.deepEqual(state.providers.fallback, before.fallback);
+  assert.equal(resolveLimiterConnectionUrls({ fallback2: { url: 'https://third.invalid' } }).rpcUrl, 'https://third.invalid');
+  for (const providerRole of ['main', 'fallback']) applyRpcLimiterSettings(state, { providerRole, rpcUrl: '' });
+  assert.equal(state.enabled, true);
+  applyRpcLimiterSettings(state, { providerRole: 'fallback2', rpcUrl: '' });
+  assert.equal(state.enabled, false);
 });

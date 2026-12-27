@@ -42,6 +42,7 @@ import {
 import { CREW_IDL, CrewConfig, type CrewIDLProgram } from '@staratlas/crew';
 import { PLAYER_PROFILE_IDL, PlayerProfile, type PlayerProfileIDLProgram } from '@staratlas/player-profile';
 import { RpcLimiter } from 'rpc_limiter';
+import { dispatch as routeRpc, outageReason, type Route, type Endpoint } from 'rpc_limiter/failover';
 import { createLimiterMetricsShutdown, LIMITER_METRICS_SHUTDOWN_MAX_MS, type LimiterMetricsShutdown } from './limiter-metrics-shutdown';
 import bs58 from 'bs58';
 import fs from 'fs/promises';
@@ -140,7 +141,7 @@ type SharedLimiterLike = {
   closeMetrics?: (deadlineAtMs: number) => Promise<void>;
 };
 
-const CLOSE_SHARED_LIMITER_METRICS = Symbol('closeSharedLimiterMetrics');
+export const CLOSE_SHARED_LIMITER_METRICS = Symbol('closeSharedLimiterMetrics');
 type ConnectionWithLimiterClose = Connection & {
   [CLOSE_SHARED_LIMITER_METRICS]?: (deadlineAtMs: number) => Promise<void>;
 };
@@ -205,10 +206,11 @@ export class RpcRequestRateLimiter {
     return await task;
   }
 
-  async wait(label: string, bucketName: 'rpc:shared' | 'tx:shared' = 'rpc:shared', method: string = label): Promise<void> {
+  async wait(label: string, bucketName: 'rpc:shared' | 'tx:shared' = 'rpc:shared', method: string = label, route?: Route): Promise<void> {
     if (this.useSharedLimiter()) {
         const sharedStartedAt = Date.now();
         const waitOptions = {
+          ...(route ? { route } : {}),
           label,
           metrics: {
             app: this.metricsApp,
@@ -305,16 +307,6 @@ function isRpcRateLimitError(error: unknown): boolean {
   return text.includes('429') || text.includes('too many requests') || text.includes('rate limit');
 }
 
-function isRpcQuotaExhaustedError(error: unknown): boolean {
-  return getErrorText(error).toLowerCase().includes('max usage reached');
-}
-
-function getRpcProviderOutcome(error: unknown): 'rate_limited' | 'quota_exhausted' | null {
-  if (isRpcQuotaExhaustedError(error)) return 'quota_exhausted';
-  if (isRpcRateLimitError(error)) return 'rate_limited';
-  return null;
-}
-
 function isTransientRpcTransportError(error: unknown): boolean {
   const text = getErrorText(error).toLowerCase();
   return (
@@ -392,7 +384,7 @@ async function callRpcWithRateLimitRetry<T>(
   }
 }
 
-function createFailoverConnection(
+export function createFailoverConnection(
   primaryUrl: string,
   fallbackUrl: string | undefined,
   logger: BotLogger,
@@ -406,6 +398,54 @@ function createFailoverConnection(
   const primary = new Connection(primaryUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Primary') });
   const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Fallback') }) : null;
   const limiter = new RpcRequestRateLimiter(getRequestsPerSecond, logger, useSharedLimiter, 'LM Market Bot', metricsProfile);
+  // Shared URLs can be replaced by another app while this process is running.
+  const connections = new Map<Endpoint, { url: string; client: Connection }>();
+  const forEndpoint = (url: string, role: Endpoint): Connection => {
+    const current = connections.get(role);
+    if (current?.url === url) return current.client;
+    const client = new Connection(url, {
+      ...connectionConfig,
+      fetchMiddleware: observeRpc(role === 'main' ? 'Primary' : 'Fallback'),
+      fetch: async (input, init) => {
+        const deadline = AbortSignal.timeout(30000);
+        try {
+          return await fetch(input, { ...init, signal: deadline });
+        } catch (error) {
+          if (deadline.aborted) throw new Error('RPC request timed out');
+          throw error;
+        }
+      },
+    });
+    connections.set(role, { url, client });
+    return client;
+  };
+
+  const executeRpc = async <T>(
+    label: string, bucket: 'rpc:shared' | 'tx:shared', method: string,
+    invoke: (connection: Connection) => Promise<T>, succeeded?: (role: Endpoint) => void,
+  ): Promise<T> => {
+    if (useSharedLimiter()) {
+      // One shared admission per attempt. Retries reuse the original arguments,
+      // including the exact signed bytes supplied to sendRawTransaction.
+      return routeRpc((route) => limiter.wait(label, bucket, method, route), async (url, role) => {
+        const result = await invoke(forEndpoint(url, role));
+        succeeded?.(role);
+        return result;
+      });
+    }
+    const local = (client: Connection) =>
+      callRpcWithRateLimitRetry(label, () => invoke(client), limiter, logger, bucket, method);
+    try {
+      const result = await local(primary);
+      succeeded?.('main');
+      return result;
+    } catch (error) {
+      if (!fallback || !outageReason(error)) throw error;
+      const result = await local(fallback);
+      succeeded?.('fallback');
+      return result;
+    }
+  };
   const metrics = new CacheTrace();
   const rpcReadCache = new Map<string, { expiresAt: number; value: unknown }>();
   type LatestBlockhashContextResult = RpcResponseAndContext<BlockhashWithExpiryBlockHeight>;
@@ -530,33 +570,9 @@ function createFailoverConnection(
 
   const fetchLatestBlockhashContext = async (args: unknown[]): Promise<LatestBlockhashContextResult> => {
     const label = 'Connection.getLatestBlockhashAndContext()';
-    try {
-      const result = await callRpcWithRateLimitRetry(
-        label,
-        () => primary.getLatestBlockhashAndContext(args[0] as Commitment | GetLatestBlockhashConfig | undefined),
-        limiter,
-        logger,
-        'rpc:shared',
-        'getLatestBlockhash',
-      );
-      countRpcMethod('getLatestBlockhash.network', 'network');
-      return result;
-    } catch (error) {
-      if (!fallback) {
-        throw error;
-      }
-      logger.warn('Primary RPC failed for Connection.getLatestBlockhashAndContext(), trying fallback RPC.', error);
-      const result = await callRpcWithRateLimitRetry(
-        'fallback Connection.getLatestBlockhashAndContext()',
-        () => fallback.getLatestBlockhashAndContext(args[0] as Commitment | GetLatestBlockhashConfig | undefined),
-        limiter,
-        logger,
-        'rpc:shared',
-        'getLatestBlockhash',
-      );
-      countRpcMethod('getLatestBlockhash.network', 'fallback');
-      return result;
-    }
+    return executeRpc(label, 'rpc:shared', 'getLatestBlockhash',
+      (connection) => connection.getLatestBlockhashAndContext(args[0] as Commitment | GetLatestBlockhashConfig | undefined),
+      (role) => countRpcMethod('getLatestBlockhash.network', role === 'main' ? 'network' : 'fallback'));
   };
 
   const readLatestBlockhash = async (
@@ -666,7 +682,6 @@ function createFailoverConnection(
         return primaryValue;
       }
 
-      const fallbackValue = fallback ? Reflect.get(fallback, prop, fallback) : null;
 
       return async (...args: unknown[]) => {
         const method = String(prop);
@@ -683,76 +698,11 @@ function createFailoverConnection(
 
         const lookupKey = getCacheKey(method, args);
         const dispatch = async () => {
-          // Provider-aware dispatch: ask the shared limiter which provider to
-          // use, dispatch to that Connection, and on 429 report it back so the
-          // failed provider goes into cooldown. When the shared limiter is
-          // disabled, default to 'main' (existing behavior).
-          const sharedLimiter = limiter.getSharedLimiter();
-          let pickedProvider: 'main' | 'fallback' = 'main';
-          if (sharedLimiter) {
-            try {
-              const pick = await limiter.waitForProvider(label, bucketName, method);
-              if (pick) pickedProvider = pick.provider;
-            } catch (waitError) {
-              logger.warn(`Shared limiter wait failed for ${label}, defaulting to main.`, waitError);
-            }
-          }
-
-          const usePickedAsPrimary = pickedProvider === 'main';
-          const pickedTarget = usePickedAsPrimary ? target : (fallback ?? target);
-          const pickedValue = usePickedAsPrimary ? primaryValue : (typeof fallbackValue === 'function' ? fallbackValue : primaryValue);
-          const otherTarget = usePickedAsPrimary ? (fallback ?? target) : target;
-          const otherValue = usePickedAsPrimary
-            ? (typeof fallbackValue === 'function' ? fallbackValue : null)
-            : primaryValue;
-          const otherLabel = usePickedAsPrimary
-            ? `fallback Connection.${String(prop)}()`
-            : `main Connection.${String(prop)}()`;
-
-          try {
-            const result = await callRpcWithRateLimitRetry(
-              label,
-              () => pickedValue.apply(pickedTarget, args),
-              limiter,
-              logger,
-              bucketName,
-              method,
-            );
-            countRpcMethod(method, usePickedAsPrimary ? 'network' : 'fallback');
-            writeCachedRpcValue(method, args, result);
-            return result;
-          } catch (error) {
-            if (!otherTarget || otherTarget === pickedTarget || typeof otherValue !== 'function') {
-              const providerOutcome = getRpcProviderOutcome(error);
-              if (sharedLimiter && providerOutcome) {
-                await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited').catch(() => undefined);
-              }
-              throw error;
-            }
-            logger.warn(
-              `Provider ${pickedProvider} failed for ${label}, trying other provider.`,
-              error,
-            );
-            const providerOutcome = getRpcProviderOutcome(error);
-            if (sharedLimiter && providerOutcome) {
-              try {
-                await sharedLimiter.recordProviderOutcome(pickedProvider, providerOutcome as 'rate_limited');
-              } catch (reportError) {
-                logger.warn(`Failed to record provider outcome for ${pickedProvider}.`, reportError);
-              }
-            }
-            const result = await callRpcWithRateLimitRetry(
-              otherLabel,
-              () => otherValue.apply(otherTarget, args),
-              limiter,
-              logger,
-              bucketName,
-              method,
-            );
-            countRpcMethod(method, usePickedAsPrimary ? 'fallback' : 'network');
-            writeCachedRpcValue(method, args, result);
-            return result;
-          }
+          const result = await executeRpc(label, bucketName, method,
+            (connection) => Reflect.get(connection, prop, connection).apply(connection, args),
+            (role) => countRpcMethod(method, role === 'main' ? 'network' : 'fallback'));
+          writeCachedRpcValue(method, args, result);
+          return result;
         };
         return lookupKey ? metrics.load('RPC lookup', lookupKey, dispatch) : dispatch();
       };
